@@ -380,7 +380,7 @@ namespace SnowDesktopApp
         private TrackBar _snowSlider;
 
         private const int DriftStep = 16;
-        private const float MaxTaskbarSnow = 46f;
+        private float MaxTaskbarSnow = 46f;
         private const float SnowmanSpawnThreshold = 0.65f;
         private const float HintThreshold = 0.45f;
 
@@ -454,10 +454,11 @@ namespace SnowDesktopApp
             TopMost = true;
             Bounds = GetVirtualScreenBounds();
 
+            _settings.Load();
             LoadSnowmanSprite();
             InitMenu();
             RebuildZones();
-            InitFlakes(_density);
+            ApplySettings();
             InitCleanButton();
 
             _startupHintUntil = DateTime.UtcNow.AddSeconds(10);
@@ -567,6 +568,14 @@ namespace SnowDesktopApp
             _menu.Items.Add(sliderHost);
 
             _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(new ToolStripMenuItem("More Settings...", null, delegate { OpenSettings(); }));
+            ToolStripMenuItem language = new ToolStripMenuItem("EN / RU", null, delegate
+            {
+                Lang.Russian = !Lang.Russian;
+                ApplyLanguage();
+                _settings.Save();
+            });
+            _menu.Items.Add(language);
             _menu.Items.Add(new ToolStripMenuItem("Exit", null, delegate { Application.Exit(); }));
             _menu.Opened += delegate { _startupHintUntil = DateTime.MinValue; };
             _cleanForm.GlassMenu = _menu;
@@ -769,7 +778,7 @@ namespace SnowDesktopApp
             if (z.TaskbarRect.Width <= 0) return;
 
             StandingSnowman man = new StandingSnowman();
-            man.HeightPx = Math.Max(110f, z.TaskbarRect.Height * 3.2f);
+            man.HeightPx = Math.Max(110f, z.TaskbarRect.Height * 3.2f) * _settings.SnowmanSize / 100f;
             man.Alpha = 1f;
 
             if (side == SpawnSide.Right)
@@ -796,9 +805,10 @@ namespace SnowDesktopApp
         private void InitFlakes(int count)
         {
             _density = Math.Max(0, count);
-            if (_flakes.Count > _density)
-                _flakes.RemoveRange(_density, _flakes.Count - _density);
-            while (_flakes.Count < _density)
+            int total = _density + (_settings.Blizzard ? BlizzardFlakes : 0);
+            if (_flakes.Count > total)
+                _flakes.RemoveRange(total, _flakes.Count - total);
+            while (_flakes.Count < total)
                 _flakes.Add(CreateFlake(true));
         }
 
@@ -865,8 +875,8 @@ namespace SnowDesktopApp
                     f.Phase += 0.06f;
                     f.Angle += f.Spin;
                     float oldY = f.Y;
-                    f.Y += f.SpeedY;
-                    f.X += (float)Math.Sin(f.Phase) * f.Drift;
+                    f.Y += f.SpeedY * (_settings.Blizzard ? 2.2f : 1f);
+                    f.X += (float)Math.Sin(f.Phase) * f.Drift + (_settings.Blizzard ? f.SpeedY : 0f); // в метель сносит ветром
                     if (f.X < z.Bounds.Left) f.X += z.Bounds.Width;
                     if (f.X >= z.Bounds.Right) f.X -= z.Bounds.Width;
 
@@ -966,10 +976,14 @@ namespace SnowDesktopApp
                 int alphaByte = (int)(235 * _snowAlpha);
                 if (alphaByte > 4 && _flakes.Count > 0)
                 {
-                    using (Pen snowPen = new Pen(Color.FromArgb(alphaByte, 255, 255, 255), 1.1f))
+                    using (Pen snowPen = new Pen(Shade(alphaByte, 1f), 1.1f))
                     {
                         for (int i = 0; i < _flakes.Count; i++)
-                            DrawVectorSnowflake(g, snowPen, _flakes[i]);
+                        {
+                            // дополнительные снежинки метели рисуем точками, чтобы не тормозило
+                            if (i < _density) DrawFlake(g, snowPen, _flakes[i]);
+                            else DrawDot(g, _flakes[i].X - Left, _flakes[i].Y - Top, _flakes[i].Size * 0.4f);
+                        }
                     }
                 }
 
@@ -984,7 +998,7 @@ namespace SnowDesktopApp
                         DrawSmoothDrifts(g, z);
 
                     if (z.ShowHint)
-                        DrawCleanHint(g, z, "Time to clean the snow!");
+                        DrawCleanHint(g, z, Lang.T("Time to clean the snow!"));
                 }
 
                 DrawWindowSnow(g);
@@ -1038,13 +1052,13 @@ namespace SnowDesktopApp
                 using (LinearGradientBrush grad = new LinearGradientBrush(
                     new PointF(0, bounds.Top - 1f),
                     new PointF(0, bounds.Bottom + 1f),
-                    Color.FromArgb(225, 255, 255, 255),
-                    Color.FromArgb(195, 255, 255, 255)))
+                    Shade(225, 1f),
+                    Shade(195, 1f)))
                 {
                     g.FillPath(grad, path);
                 }
 
-                using (Pen rim = new Pen(Color.FromArgb(235, 255, 255, 255), 1.2f))
+                using (Pen rim = new Pen(Shade(235, 1f), 1.2f))
                     g.DrawCurve(rim, crest, 0.45f);
             }
         }
@@ -1070,7 +1084,7 @@ namespace SnowDesktopApp
 
         private void DrawStartupHint(Graphics g, MonitorZone primaryZone)
         {
-            const string text = "Right-click the Clean button to open the context menu with additional settings.";
+            string text = Lang.T("Right-click the Clean button to open the context menu with additional settings.");
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
 
             using (Font f = new Font("Segoe UI", 12.5f, FontStyle.Regular, GraphicsUnit.Pixel))
@@ -1282,6 +1296,18 @@ namespace SnowDesktopApp
             get { Point p = Cursor.Position; return new PointF(p.X + _grab.X, p.Y + _grab.Y); }
         }
 
+        private static Color Tint(int alpha, float k)
+        {
+            Color c = SnowSettings.SnowColor;
+            return Color.FromArgb(alpha, (int)(c.R * k), (int)(c.G * k), (int)(c.B * k));
+        }
+
+        public void Repaint()
+        {
+            if (_dib != null) { _dib.Dispose(); _dib = null; }
+            Render();
+        }
+
         public void Render()
         {
             if (!IsHandleCreated || IsDisposed) return;
@@ -1295,8 +1321,8 @@ namespace SnowDesktopApp
                 using (Bitmap wrap = _dib.CreateWrappingBitmap())
                 using (Graphics g = Graphics.FromImage(wrap))
                 using (LinearGradientBrush body = new LinearGradientBrush(new Point(0, 0), new Point(size, size),
-                    Color.FromArgb(230, 255, 255, 255), Color.FromArgb(215, 238, 242, 247)))
-                using (Pen rim = new Pen(Color.FromArgb(220, 215, 225, 235), 1f))
+                    Tint(230, 1f), Tint(215, 0.95f)))
+                using (Pen rim = new Pen(Tint(220, 0.88f), 1f))
                 {
                     g.SmoothingMode = SmoothingMode.AntiAlias;
                     g.FillEllipse(body, 1f, 1f, R * 2f - 1f, R * 2f - 1f);
@@ -1326,11 +1352,12 @@ namespace SnowDesktopApp
     public partial class OverlayForm
     {
         private const int WindowStep = 8;           // ширина столбика снега на окне
-        private const float MaxWindowSnow = 24f;    // максимум снега на окне
+        private float MaxWindowSnow = 24f;    // максимум снега на окне
         private const float MaxPileSnow = 80f;      // максимум горбика от разбитых комков
         private const int WindowInset = 8;          // невидимые края окон Windows
         private const int MaxBalls = 10;
         private const float BreakSpeed = 11f;       // быстрее этого комок разбивается о панель
+        private const float MaxBallRadius = 85f;    // такой огромный комок разваливается под своим весом
         private const float MaxSwing = 0.785f;      // предел раскачивания: 45 градусов
 
         private sealed class WindowSnow
@@ -1384,7 +1411,13 @@ namespace SnowDesktopApp
                 if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
-                if (pid == ownPid) return true;
+                if (pid == ownPid)
+                {
+                    RECT own;
+                    if (_settingsForm != null && !_settingsForm.IsDisposed && hWnd == _settingsForm.Handle && GetWindowRect(hWnd, out own))
+                        above.Add(Rectangle.FromLTRB(own.Left, own.Top, own.Right, own.Bottom));
+                    return true;
+                }
 
                 int cloaked;
                 try { if (DwmGetWindowAttribute(hWnd, 14, out cloaked, 4) == 0 && cloaked != 0) return true; }
@@ -1555,7 +1588,7 @@ namespace SnowDesktopApp
                 int i = center + k;
                 if (i < 0 || i >= z.Heights.Length) continue;
                 float add = r * 1.2f * (float)Math.Cos(Math.PI / 2.0 * k / (half + 1));
-                z.Heights[i] = Math.Min(MaxPileSnow, z.Heights[i] + add);
+                z.Heights[i] = Math.Max(z.Heights[i], Math.Min(Math.Max(MaxPileSnow, MaxTaskbarSnow), z.Heights[i] + add));
                 z.Caps[i] = Math.Max(z.Caps[i], z.Heights[i]);
             }
         }
@@ -1757,7 +1790,8 @@ namespace SnowDesktopApp
 
                 StandingSnowman man = new StandingSnowman();
                 man.X = bottom.X;
-                man.HeightPx = Math.Max(110f, z.TaskbarRect.Height * 3.2f);
+                // размер снеговика зависит от комков, из которых его слепили
+                man.HeightPx = Math.Max(90f, Math.Min(420f, (bottom.R + middle.R + head.R) * 2f)) * _settings.SnowmanSize / 100f;
                 man.Alpha = 1f;
                 z.Snowmen.Add(man);
                 Appear(z, man);
@@ -1893,7 +1927,7 @@ namespace SnowDesktopApp
             float[] height = { 0.20f, 0.56f, 0.84f };
             for (int i = 0; i < 3; i++)
             {
-                float r = Math.Max(10f, Math.Min(36f, man.HeightPx * size[i]));
+                float r = Math.Max(10f, Math.Min(80f, man.HeightPx * size[i]));
                 if (_balls.Count >= MaxBalls) RemoveBall(0);
                 SpawnBall(man.X + (i - 1) * 25f, ground - man.HeightPx * height[i], r);
                 SnowballForm b = _balls[_balls.Count - 1];
@@ -1949,11 +1983,43 @@ namespace SnowDesktopApp
             return false;
         }
 
+        // комок разваливается: снежная пыль и небольшой горбик (меньше самого комка)
+        private void Collapse(int index)
+        {
+            SnowballForm b = _balls[index];
+            for (int i = 0; i < 70 && _clumps.Count < 600; i++)
+            {
+                double angle = _rng.NextDouble() * Math.PI * 2.0;
+                double dist = Math.Sqrt(_rng.NextDouble()) * b.R;
+                Clump c = new Clump();
+                c.X = b.X + (float)(Math.Cos(angle) * dist);
+                c.Y = b.Y + (float)(Math.Sin(angle) * dist);
+                c.Vx = (float)(Math.Cos(angle) * 2.5);
+                c.Vy = -(float)(_rng.NextDouble() * 2.0);
+                c.R = 2f + (float)_rng.NextDouble() * 4f;
+                c.MaxFall = 3f + (float)_rng.NextDouble() * 3f;
+                _clumps.Add(c);
+            }
+
+            // горбик только если комок развалился прямо на панели задач
+            MonitorZone z = ZoneAt(b.X, b.Y);
+            if (z != null && b.Y + b.R >= z.TaskbarRect.Top - MaxPileSnow)
+                AddPile(z, b.X, 24f);
+
+            RemoveBall(index);
+        }
+
         private void UpdateBall(int index)
         {
             SnowballForm b = _balls[index];
             float surface;
             WindowSnow w;
+
+            if (b.R >= MaxBallRadius)
+            {
+                Collapse(index);
+                return;
+            }
 
             if (b.Held)
             {
@@ -1969,7 +2035,7 @@ namespace SnowDesktopApp
                     float moved = Math.Abs(tx - b.X);
                     if (moved > 0.5f && win.Heights[bin] > 1f)
                     {
-                        b.R = Math.Min(38f, b.R + moved * 0.04f);
+                        b.R = Math.Min(MaxBallRadius, b.R + moved * 0.015f);
                         win.Heights[bin] = Math.Max(0f, win.Heights[bin] - moved);
                     }
                     break;
@@ -1987,7 +2053,7 @@ namespace SnowDesktopApp
                         float moved = Math.Abs(tx - b.X);
                         if (bin >= 0 && bin < ground.Heights.Length && moved > 0.5f && ground.Heights[bin] > 1f)
                         {
-                            b.R = Math.Min(38f, b.R + moved * 0.04f);
+                            b.R = Math.Min(MaxBallRadius, b.R + moved * 0.015f);
                             ground.Heights[bin] = Math.Max(0f, ground.Heights[bin] - moved * 0.5f);
                         }
                     }
@@ -2127,13 +2193,492 @@ namespace SnowDesktopApp
             {
                 _dots[r] = new Bitmap(r * 2 + 2, r * 2 + 2, PixelFormat.Format32bppPArgb);
                 using (Graphics g = Graphics.FromImage(_dots[r]))
-                using (SolidBrush white = new SolidBrush(Color.FromArgb(240, 250, 253, 255)))
+                using (SolidBrush white = new SolidBrush(Shade(240, 1f)))
                 {
                     g.SmoothingMode = SmoothingMode.AntiAlias;
                     g.FillEllipse(white, 1, 1, r * 2, r * 2);
                 }
             }
             return _dots[r];
+        }
+    }
+}
+
+namespace SnowDesktopApp
+{
+    // Настройки снега, сохраняются в settings.txt рядом с программой
+    internal sealed class SnowSettings
+    {
+        public static Color SnowColor = Color.White; // общий цвет для всего снега
+
+        public int SnowmanSize = 100;   // проценты
+        public int FlakeStyle = 0;      // 0 классика, 1 точки, 2 звёзды, 3 кристаллы
+        public bool Blizzard = false;
+        public int TaskbarMax = 46;
+        public int WindowMax = 24;
+
+        private static string FilePath
+        {
+            get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.txt"); }
+        }
+
+        public void Reset()
+        {
+            SnowColor = Color.White;
+            SnowmanSize = 100; FlakeStyle = 0; Blizzard = false; TaskbarMax = 46; WindowMax = 24;
+            Lang.Russian = false;
+        }
+
+        public void Save()
+        {
+            try
+            {
+                File.WriteAllLines(FilePath, new string[] {
+                    SnowColor.ToArgb().ToString(), SnowmanSize.ToString(), FlakeStyle.ToString(),
+                    Blizzard.ToString(), TaskbarMax.ToString(), WindowMax.ToString(), Lang.Russian.ToString() });
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        public void Load()
+        {
+            try
+            {
+                if (!File.Exists(FilePath)) return;
+                string[] s = File.ReadAllLines(FilePath);
+                SnowColor = Color.FromArgb(int.Parse(s[0]));
+                SnowmanSize = Math.Max(60, Math.Min(200, int.Parse(s[1])));
+                FlakeStyle = Math.Max(0, Math.Min(3, int.Parse(s[2])));
+                Blizzard = bool.Parse(s[3]);
+                TaskbarMax = Math.Max(20, Math.Min(120, int.Parse(s[4])));
+                WindowMax = Math.Max(8, Math.Min(60, int.Parse(s[5])));
+                Lang.Russian = s.Length > 6 && bool.Parse(s[6]);
+            }
+            catch (Exception) { Reset(); } // повреждённый файл: берём стандартные
+        }
+    }
+
+    // перевод: по английскому тексту находим русский
+    internal static class Lang
+    {
+        public static bool Russian = false;
+
+        private static readonly Dictionary<string, string> Ru = new Dictionary<string, string>
+        {
+            { "SnowMan (Random)", "Снеговик (случайный)" },
+            { "Clean Hint", "Напоминание об уборке" },
+            { "Snowball", "Снежный комок" },
+            { "Shake Off Windows", "Стряхнуть снег с окон" },
+            { "Snow Density:", "Плотность снега:" },
+            { "More Settings...", "Другие настройки..." },
+            { "Exit", "Выход" },
+            { "Time to clean the snow!", "Пора убрать снег!" },
+            { "Right-click the Clean button to open the context menu with additional settings.", "Нажмите правой кнопкой на Clean, чтобы открыть меню с настройками." },
+            { "Snow settings", "Настройки снега" },
+            { "Snow color", "Цвет снега" },
+            { "Other color…", "Другой цвет…" },
+            { "Snowflakes", "Снежинки" },
+            { "Classic", "Классика" },
+            { "Dots", "Точки" },
+            { "Stars", "Звёзды" },
+            { "Crystals", "Кристаллы" },
+            { "Blizzard (heavy snowfall)", "Метель (сильный снегопад)" },
+            { "Snowman size", "Размер снеговика" },
+            { "Max snow on taskbar", "Максимум снега на панели задач" },
+            { "Max snow on windows", "Максимум снега на окнах" },
+            { "Reset", "Сбросить" },
+            { "Done", "Готово" },
+        };
+
+        public static string T(string english)
+        {
+            string result;
+            return Russian && Ru.TryGetValue(english, out result) ? result : english;
+        }
+    }
+
+    internal static class Ui
+    {
+        public static readonly Color Back = Color.FromArgb(32, 33, 36);
+        public static readonly Color Field = Color.FromArgb(52, 54, 58);
+        public static readonly Color Text = Color.FromArgb(232, 234, 237);
+        public static readonly Color Muted = Color.FromArgb(154, 160, 166);
+        public static readonly Color Accent = Color.FromArgb(92, 157, 230);
+    }
+
+    internal sealed class FlatSlider : Control
+    {
+        private readonly int _min, _max;
+        private int _value;
+        public event EventHandler ValueChanged;
+
+        public FlatSlider(int min, int max, int value)
+        {
+            _min = min; _max = max; _value = value;
+            DoubleBuffered = true;
+            Cursor = Cursors.Hand;
+        }
+
+        public int Value
+        {
+            get { return _value; }
+            set
+            {
+                int v = Math.Max(_min, Math.Min(_max, value));
+                if (v == _value) return;
+                _value = v;
+                Invalidate();
+                if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+            }
+        }
+
+        private void FromMouse(int x) { Value = _min + (int)Math.Round((x - 8f) / Math.Max(1, Width - 16) * (_max - _min)); }
+        protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left) FromMouse(e.X); }
+        protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); if (e.Button == MouseButtons.Left) FromMouse(e.X); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float x = 8f + (Width - 16f) * (_value - _min) / (_max - _min);
+            float y = Height / 2f;
+            using (SolidBrush track = new SolidBrush(Ui.Field))
+            using (SolidBrush fill = new SolidBrush(Ui.Accent))
+            using (SolidBrush knob = new SolidBrush(Ui.Text))
+            {
+                g.FillRectangle(track, 8f, y - 2f, Width - 16f, 4f);
+                g.FillRectangle(fill, 8f, y - 2f, x - 8f, 4f);
+                g.FillEllipse(knob, x - 7f, y - 7f, 14f, 14f);
+            }
+        }
+    }
+
+    // большая палитра: ряд серых и 9 оттенков каждого из 24 цветов
+    internal sealed class PalettePanel : Control
+    {
+        public const int Cols = 24, Rows = 10, Cell = 15;
+        public event EventHandler Picked;
+        public Color Selected;
+
+        public PalettePanel()
+        {
+            DoubleBuffered = true;
+            Cursor = Cursors.Hand;
+            Size = new Size(Cols * Cell, Rows * Cell);
+        }
+
+        private static Color At(int col, int row)
+        {
+            if (row == 0)
+            {
+                int v = 255 - col * 255 / (Cols - 1);
+                return Color.FromArgb(v, v, v);
+            }
+            double light = 0.93 - (row - 1) * 0.095;
+            double h = col / (double)Cols;
+            double q = light < 0.5 ? light * 1.9 : light + 0.9 - light * 0.9;
+            double p = 2 * light - q;
+            return Color.FromArgb(Channel(p, q, h + 1.0 / 3), Channel(p, q, h), Channel(p, q, h - 1.0 / 3));
+        }
+
+        private static int Channel(double p, double q, double t)
+        {
+            if (t < 0) t += 1;
+            if (t > 1) t -= 1;
+            double v = t < 1.0 / 6 ? p + (q - p) * 6 * t : t < 0.5 ? q : t < 2.0 / 3 ? p + (q - p) * (2.0 / 3 - t) * 6 : p;
+            return (int)Math.Round(Math.Max(0, Math.Min(1, v)) * 255);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            for (int r = 0; r < Rows; r++)
+                for (int c = 0; c < Cols; c++)
+                {
+                    Color color = At(c, r);
+                    using (SolidBrush b = new SolidBrush(color))
+                        e.Graphics.FillRectangle(b, c * Cell, r * Cell, Cell - 1, Cell - 1);
+                    if (color.ToArgb() == Selected.ToArgb())
+                        using (Pen mark = new Pen(Ui.Accent, 2f))
+                            e.Graphics.DrawRectangle(mark, c * Cell + 1, r * Cell + 1, Cell - 3, Cell - 3);
+                }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            int c = e.X / Cell, r = e.Y / Cell;
+            if (c < 0 || c >= Cols || r < 0 || r >= Rows) return;
+            Selected = At(c, r);
+            Invalidate();
+            if (Picked != null) Picked(this, EventArgs.Empty);
+        }
+    }
+
+    internal sealed class SettingsForm : Form
+    {
+        private readonly SnowSettings _s;
+        private readonly Action _apply;
+        private int _y = 18;
+        private const int Pad = 22;
+        private const int Inner = PalettePanel.Cols * PalettePanel.Cell;
+
+        public SettingsForm(SnowSettings settings, Action apply)
+        {
+            _s = settings;
+            _apply = apply;
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowIcon = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.CenterScreen;
+            AutoScaleMode = AutoScaleMode.None;
+            BackColor = Ui.Back;
+            ForeColor = Ui.Text;
+            Font = new Font("Segoe UI", 9f);
+            Build();
+        }
+
+        public bool Russian;
+
+        public void Build()
+        {
+            Russian = Lang.Russian;
+            Text = Lang.T("Snow settings");
+            Controls.Clear();
+            _y = 18;
+
+            Title(Lang.T("Snow color"));
+            PalettePanel palette = new PalettePanel();
+            palette.Selected = SnowSettings.SnowColor;
+            palette.Location = new Point(Pad, _y);
+            palette.Picked += delegate { SnowSettings.SnowColor = palette.Selected; _apply(); };
+            Controls.Add(palette);
+            _y += palette.Height + 8;
+
+            Button more = MakeButton(Lang.T("Other color…"), Pad, 120);
+            more.Click += delegate
+            {
+                using (ColorDialog d = new ColorDialog())
+                {
+                    d.FullOpen = true;
+                    d.Color = SnowSettings.SnowColor;
+                    if (d.ShowDialog(this) != DialogResult.OK) return;
+                    SnowSettings.SnowColor = d.Color;
+                    palette.Selected = d.Color;
+                    palette.Invalidate();
+                    _apply();
+                }
+            };
+            _y += 44;
+
+            Title(Lang.T("Snowflakes"));
+            string[] names = { "Classic", "Dots", "Stars", "Crystals" };
+            Button[] styles = new Button[names.Length];
+            for (int i = 0; i < names.Length; i++)
+            {
+                int index = i;
+                styles[i] = MakeButton(Lang.T(names[i]), Pad + i * (Inner / 4), Inner / 4 - 4);
+                styles[i].Click += delegate
+                {
+                    _s.FlakeStyle = index;
+                    for (int k = 0; k < styles.Length; k++) styles[k].BackColor = k == index ? Ui.Accent : Ui.Field;
+                    _apply();
+                };
+                styles[i].BackColor = i == _s.FlakeStyle ? Ui.Accent : Ui.Field;
+            }
+            _y += 44;
+
+            CheckBox storm = new CheckBox();
+            storm.Text = Lang.T("Blizzard (heavy snowfall)");
+            storm.Checked = _s.Blizzard;
+            storm.AutoSize = true;
+            storm.Location = new Point(Pad, _y);
+            storm.CheckedChanged += delegate { _s.Blizzard = storm.Checked; _apply(); };
+            Controls.Add(storm);
+            _y += 36;
+
+            Slider(Lang.T("Snowman size"), 60, 200, _s.SnowmanSize, "%", delegate(int v) { _s.SnowmanSize = v; });
+            Slider(Lang.T("Max snow on taskbar"), 20, 120, _s.TaskbarMax, " px", delegate(int v) { _s.TaskbarMax = v; });
+            Slider(Lang.T("Max snow on windows"), 8, 60, _s.WindowMax, " px", delegate(int v) { _s.WindowMax = v; });
+
+            Button reset = MakeButton(Lang.T("Reset"), Pad, 90);
+            reset.Click += delegate
+            {
+                _s.Reset();
+                _apply();
+                BeginInvoke((Action)Build);
+            };
+            Button close = MakeButton(Lang.T("Done"), Pad + Inner - 90, 90);
+            close.BackColor = Ui.Accent;
+            close.Click += delegate { Close(); };
+            _y += 50;
+
+            ClientSize = new Size(Inner + Pad * 2, _y);
+        }
+
+        private void Title(string text)
+        {
+            Label l = new Label();
+            l.Text = text;
+            l.ForeColor = Ui.Muted;
+            l.AutoSize = true;
+            l.Location = new Point(Pad - 3, _y);
+            Controls.Add(l);
+            _y += 24;
+        }
+
+        private Button MakeButton(string text, int x, int width)
+        {
+            Button b = new Button();
+            b.Text = text;
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = 0;
+            b.BackColor = Ui.Field;
+            b.ForeColor = Ui.Text;
+            b.Cursor = Cursors.Hand;
+            b.SetBounds(x, _y, width, 30);
+            Controls.Add(b);
+            return b;
+        }
+
+        private void Slider(string name, int min, int max, int value, string unit, Action<int> set)
+        {
+            Label l = new Label();
+            l.Text = name;
+            l.ForeColor = Ui.Muted;
+            l.AutoSize = true;
+            l.Location = new Point(Pad - 3, _y);
+            Label number = new Label();
+            number.Text = value + unit;
+            number.TextAlign = ContentAlignment.TopRight;
+            number.SetBounds(Pad + Inner - 70, _y, 70, 18);
+            FlatSlider slider = new FlatSlider(min, max, value);
+            slider.SetBounds(Pad - 8, _y + 22, Inner + 16, 22);
+            slider.ValueChanged += delegate { number.Text = slider.Value + unit; set(slider.Value); _apply(); };
+            Controls.Add(number);
+            Controls.Add(l);
+            Controls.Add(slider);
+            _y += 56;
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            _s.Save();
+            base.OnFormClosed(e);
+        }
+    }
+
+    public partial class OverlayForm
+    {
+        private const int BlizzardFlakes = 450;
+        private readonly SnowSettings _settings = new SnowSettings();
+        private SettingsForm _settingsForm;
+        private int _appliedSnowmanSize = 100;
+        private Color _appliedColor = Color.White;
+
+        private void ApplyLanguage()
+        {
+            foreach (ToolStripItem item in _menu.Items)
+            {
+                if (string.IsNullOrEmpty(item.Text)) continue;
+                if (item.Tag == null) item.Tag = item.Text; // запоминаем английское название
+                item.Text = Lang.T((string)item.Tag);
+            }
+            if (_settingsForm != null && !_settingsForm.IsDisposed && _settingsForm.Russian != Lang.Russian)
+                _settingsForm.BeginInvoke((Action)_settingsForm.Build);
+        }
+
+        private void OpenSettings()
+        {
+            if (_settingsForm == null || _settingsForm.IsDisposed)
+                _settingsForm = new SettingsForm(_settings, ApplySettings);
+            _settingsForm.Show();
+            _settingsForm.Activate();
+        }
+
+        private void ApplySettings()
+        {
+            // максимум снега: перестраиваем горбики и срезаем лишнее
+            if (MaxTaskbarSnow != _settings.TaskbarMax)
+            {
+                MaxTaskbarSnow = _settings.TaskbarMax;
+                foreach (MonitorZone z in _zones)
+                {
+                    BuildMounds(z);
+                    for (int i = 0; i < z.Heights.Length; i++) z.Heights[i] = Math.Min(z.Heights[i], z.Caps[i]);
+                }
+            }
+            if (MaxWindowSnow != _settings.WindowMax)
+            {
+                MaxWindowSnow = _settings.WindowMax;
+                foreach (WindowSnow w in _windows.Values)
+                    for (int i = 0; i < w.Heights.Length; i++) w.Heights[i] = Math.Min(w.Heights[i], MaxWindowSnow);
+            }
+
+            if (_appliedSnowmanSize != _settings.SnowmanSize)
+            {
+                foreach (MonitorZone z in _zones)
+                    foreach (StandingSnowman man in z.Snowmen)
+                        man.HeightPx = man.HeightPx * _settings.SnowmanSize / _appliedSnowmanSize;
+                _appliedSnowmanSize = _settings.SnowmanSize;
+            }
+
+            if (_appliedColor != SnowSettings.SnowColor)
+            {
+                _appliedColor = SnowSettings.SnowColor;
+                for (int i = 0; i < _dots.Length; i++)
+                    if (_dots[i] != null) { _dots[i].Dispose(); _dots[i] = null; }
+                foreach (SnowballForm b in _balls) b.Repaint();
+            }
+
+            InitFlakes(_density); // метель добавляет или убирает снежинки
+            ApplyLanguage();
+        }
+
+        private static Color Shade(int alpha, float k)
+        {
+            Color c = SnowSettings.SnowColor;
+            return Color.FromArgb(alpha, (int)(c.R * k), (int)(c.G * k), (int)(c.B * k));
+        }
+
+        private void DrawFlake(Graphics g, Pen pen, Flake f)
+        {
+            float cx = f.X - Left, cy = f.Y - Top, r = f.Size;
+            if (_settings.FlakeStyle == 1)
+            {
+                DrawDot(g, cx, cy, r * 0.55f);
+            }
+            else if (_settings.FlakeStyle == 2)
+            {
+                for (int k = 0; k < 4; k++)
+                {
+                    double a = k * Math.PI / 4.0 + f.Angle;
+                    float len = k % 2 == 0 ? r : r * 0.5f; // длинные и короткие лучи
+                    float dx = (float)Math.Cos(a) * len, dy = (float)Math.Sin(a) * len;
+                    g.DrawLine(pen, cx - dx, cy - dy, cx + dx, cy + dy);
+                }
+            }
+            else if (_settings.FlakeStyle == 3)
+            {
+                PointF[] hex = new PointF[6];
+                for (int k = 0; k < 6; k++)
+                {
+                    double a = k * Math.PI / 3.0 + f.Angle;
+                    float cos = (float)Math.Cos(a), sin = (float)Math.Sin(a);
+                    hex[k] = new PointF(cx + cos * r * 0.55f, cy + sin * r * 0.55f);
+                    g.DrawLine(pen, cx, cy, cx + cos * r, cy + sin * r);
+                }
+                g.DrawPolygon(pen, hex);
+            }
+            else DrawVectorSnowflake(g, pen, f);
+        }
+
+        private void DrawDot(Graphics g, float x, float y, float radius)
+        {
+            Bitmap dot = GetDot(radius);
+            g.DrawImageUnscaled(dot, (int)x - dot.Width / 2, (int)y - dot.Height / 2);
         }
     }
 }
