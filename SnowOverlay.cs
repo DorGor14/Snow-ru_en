@@ -30,7 +30,6 @@ namespace SnowDesktopApp
         private IntPtr _screenDc;
         private IntPtr _hBitmap;
         private IntPtr _oldBitmap;
-        private byte[] _zeroBuffer;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct BITMAPINFOHEADER
@@ -98,13 +97,13 @@ namespace SnowDesktopApp
             return new Bitmap(Width, Height, Width * 4, PixelFormat.Format32bppPArgb, Bits);
         }
 
+        [DllImport("kernel32.dll", EntryPoint = "RtlZeroMemory")]
+        private static extern void ZeroMemory(IntPtr destination, IntPtr length);
+
         public void Clear()
         {
             if (Bits == IntPtr.Zero) return;
-            int bytes = Width * Height * 4;
-            if (_zeroBuffer == null || _zeroBuffer.Length != bytes)
-                _zeroBuffer = new byte[bytes];
-            Marshal.Copy(_zeroBuffer, 0, Bits, bytes);
+            ZeroMemory(Bits, new IntPtr((long)Width * Height * 4));
         }
 
         public void Dispose()
@@ -326,7 +325,7 @@ namespace SnowDesktopApp
         }
     }
 
-    public class OverlayForm : Form
+    public partial class OverlayForm : Form
     {
         private enum SpawnSide { Left, Center, Right }
 
@@ -342,6 +341,13 @@ namespace SnowDesktopApp
             public float HeightPx;
             public float Alpha;
             public bool FlipHorizontal;
+            public bool Held;
+            public bool Torn;            // оторван от панели
+            public float Lift;           // насколько приподнят над панелью
+            public float Angle, Omega;   // угол и скорость раскачивания (радианы)
+            public float PivotX, PivotY; // за какую точку держим оторванного
+            public float GrabY, LastX, LastY, Vx, Vy, PrevDx, PrevDy;
+            public DateTime Born = DateTime.MinValue; // для анимации появления
         }
 
         private sealed class MonitorZone
@@ -374,7 +380,7 @@ namespace SnowDesktopApp
         private TrackBar _snowSlider;
 
         private const int DriftStep = 16;
-        private const float MaxTaskbarSnow = 34f;
+        private const float MaxTaskbarSnow = 46f;
         private const float SnowmanSpawnThreshold = 0.65f;
         private const float HintThreshold = 0.45f;
 
@@ -532,6 +538,11 @@ namespace SnowDesktopApp
                         _zones[i].ShowHint = false;
             };
             _menu.Items.Add(hintItem);
+            _menu.Items.Add(new ToolStripMenuItem("Snowball", null, delegate { SpawnBallFromMenu(); }));
+            _menu.Items.Add(new ToolStripMenuItem("Shake Off Windows", null, delegate
+            {
+                foreach (WindowSnow w in _windows.Values) ShakeOff(w);
+            }));
 
             _menu.Items.Add(new ToolStripSeparator());
 
@@ -568,6 +579,7 @@ namespace SnowDesktopApp
                 _startupHintUntil = DateTime.MinValue;
                 _snowPaused = true;
                 _melting = true;
+                ClearWindowSnow();
                 for (int i = 0; i < _zones.Count; i++)
                 {
                     MonitorZone z = _zones[i];
@@ -690,6 +702,16 @@ namespace SnowDesktopApp
             return best;
         }
 
+        private void FillThinnest(MonitorZone z, float amount)
+        {
+            int best = _rng.Next(0, z.Heights.Length);
+            for (int i = 0; i < z.Heights.Length; i++)
+                if (z.Heights[i] / z.Caps[i] < z.Heights[best] / z.Caps[best]) best = i;
+            AddSnow(z, best - 1, amount * 0.5f);
+            AddSnow(z, best, amount);
+            AddSnow(z, best + 1, amount * 0.5f);
+        }
+
         private void AddSnow(MonitorZone z, int bin, float amount)
         {
             if (bin < 0 || bin >= z.Heights.Length) return;
@@ -768,6 +790,7 @@ namespace SnowDesktopApp
 
             z.Snowmen.Clear();
             z.Snowmen.Add(man);
+            Appear(z, man);
         }
 
         private void InitFlakes(int count)
@@ -841,10 +864,17 @@ namespace SnowDesktopApp
                     MonitorZone z = _zones[f.ZoneIndex];
                     f.Phase += 0.06f;
                     f.Angle += f.Spin;
+                    float oldY = f.Y;
                     f.Y += f.SpeedY;
                     f.X += (float)Math.Sin(f.Phase) * f.Drift;
                     if (f.X < z.Bounds.Left) f.X += z.Bounds.Width;
                     if (f.X >= z.Bounds.Right) f.X -= z.Bounds.Width;
+
+                    if (!_melting && LandOnWindow(f.X, oldY, f.Y))
+                    {
+                        _flakes[i] = CreateFlake(false);
+                        continue;
+                    }
 
                     if (z.Heights.Length > 0 && f.X >= z.TaskbarRect.Left && f.X <= z.TaskbarRect.Right)
                     {
@@ -856,6 +886,7 @@ namespace SnowDesktopApp
                             AddSnow(z, target, 0.65f);
                             AddSnow(z, target - 1, 0.25f);
                             AddSnow(z, target + 1, 0.25f);
+                            FillThinnest(z, 0.6f); // подсыпаем самое пустое место панели
                             f = CreateFlake(false);
                         }
                     }
@@ -864,6 +895,8 @@ namespace SnowDesktopApp
                     _flakes[i] = f;
                 }
             }
+
+            UpdateWindowSnow();
 
             DateTime now = DateTime.UtcNow;
             for (int zi = 0; zi < _zones.Count; zi++)
@@ -954,6 +987,8 @@ namespace SnowDesktopApp
                         DrawCleanHint(g, z, "Time to clean the snow!");
                 }
 
+                DrawWindowSnow(g);
+
                 if (DateTime.UtcNow < _startupHintUntil && _zones.Count > 0)
                     DrawStartupHint(g, _zones[0]);
             }
@@ -1003,13 +1038,13 @@ namespace SnowDesktopApp
                 using (LinearGradientBrush grad = new LinearGradientBrush(
                     new PointF(0, bounds.Top - 1f),
                     new PointF(0, bounds.Bottom + 1f),
-                    Color.FromArgb(245, 255, 255, 255),
-                    Color.FromArgb(170, 198, 224, 245)))
+                    Color.FromArgb(225, 255, 255, 255),
+                    Color.FromArgb(195, 255, 255, 255)))
                 {
                     g.FillPath(grad, path);
                 }
 
-                using (Pen rim = new Pen(Color.FromArgb(230, 255, 255, 255), 1.2f))
+                using (Pen rim = new Pen(Color.FromArgb(235, 255, 255, 255), 1.2f))
                     g.DrawCurve(rim, crest, 0.45f);
             }
         }
@@ -1100,18 +1135,51 @@ namespace SnowDesktopApp
 
         private void DrawStandingSnowman(Graphics g, MonitorZone z, StandingSnowman man)
         {
-            float groundY = z.TaskbarRect.Top - Top + 1f;
-            float cx = man.X - Left;
+            GraphicsState st = g.Save();
+            float degrees = man.Angle * 180f / (float)Math.PI;
+            if (man.Torn)
+            {
+                g.TranslateTransform(man.PivotX - Left, man.PivotY - Top);
+                g.RotateTransform(degrees);
+                g.TranslateTransform(0f, man.HeightPx * 0.75f);
+            }
+            else
+            {
+                g.TranslateTransform(man.X - Left, z.TaskbarRect.Top - Top + 1f - EdgeDrop(man)); // при наклоне чуть приподнимаем
+                g.RotateTransform(degrees);
+            }
+            DrawSnowmanBody(g, man);
+            g.Restore(st);
+        }
+
+        // насколько нижний край уходит вниз при наклоне
+        private float EdgeDrop(StandingSnowman man)
+        {
+            float aspect = _snowmanSprite != null
+                ? (float)_snowmanSprite.Width / Math.Max(1, _snowmanSprite.Height) : 0.56f;
+            return man.HeightPx * aspect * 0.5f * (float)Math.Abs(Math.Sin(man.Angle));
+        }
+
+        // рисует снеговика так, что его основание в точке (0, 0)
+        private void DrawSnowmanBody(Graphics g, StandingSnowman man)
+        {
+            float cx = 0f, groundY = 0f;
+
+            // вырастает за 0.8 секунды с лёгким подпрыгиванием
+            double t = (DateTime.UtcNow - man.Born).TotalSeconds / 0.8;
+            if (t < 1.0)
+            {
+                double u = Math.Max(0.0, t) - 1.0;
+                float k = (float)Math.Max(0.05, 1.0 + 2.7 * u * u * u + 1.7 * u * u);
+                g.ScaleTransform(k, k);
+            }
 
             if (_snowmanSprite != null)
             {
                 float h = man.HeightPx;
                 float w = h * ((float)_snowmanSprite.Width / Math.Max(1, _snowmanSprite.Height));
-                GraphicsState st = g.Save();
-                g.TranslateTransform(cx, groundY);
                 if (man.FlipHorizontal) g.ScaleTransform(-1f, 1f);
                 g.DrawImage(_snowmanSprite, new Rectangle((int)(-w / 2f), (int)(-h), (int)w, (int)h));
-                g.Restore(st);
                 return;
             }
 
@@ -1130,6 +1198,942 @@ namespace SnowDesktopApp
                     new PointF(cx + dir * r2 * 0.5f, groundY - r1 * 2f - r2 + 6f)
                 });
             }
+        }
+    }
+
+    // Комок снега: отдельное маленькое окно, чтобы его можно было хватать мышкой
+    internal sealed class SnowballForm : Form
+    {
+        public float X, Y, Vx, Vy, R;
+        public bool Held;
+        public IntPtr OnWindow = IntPtr.Zero; // на каком окне лежит
+        public float WindowOffset;            // положение относительно левого края окна
+        public bool OnGround;                 // лежит на панели задач
+        public SnowballForm Under;            // на каком комке лежит
+        public float UnderDx;
+        private Point _grab;
+        private DibSurface _dib;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT { public int X, Y; }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SIZE { public int cx, cy; }
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        private struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
+
+        [DllImport("user32.dll")]
+        private static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
+            IntPtr hdcSrc, ref POINT pprSrc, uint crKey, ref BLENDFUNCTION pblend, uint dwFlags);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        public SnowballForm(float x, float y, float r)
+        {
+            X = x; Y = y; R = r;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            TopMost = true;
+            Cursor = Cursors.Hand;
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x00080000 | 0x00000008 | 0x00000080 | 0x08000000;
+                return cp;
+            }
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            Point p = Cursor.Position;
+            _grab = new Point((int)X - p.X, (int)Y - p.Y);
+            Held = true;
+            Capture = true;
+            Vx = Vy = 0f;
+            OnWindow = IntPtr.Zero;
+            OnGround = false;
+            Under = null;
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Left) Held = false;
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!Capture) Held = false;
+        }
+
+        public PointF Target
+        {
+            get { Point p = Cursor.Position; return new PointF(p.X + _grab.X, p.Y + _grab.Y); }
+        }
+
+        public void Render()
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            int size = (int)Math.Ceiling(R * 2f) + 2;
+
+            if (_dib == null || _dib.Width != size)
+            {
+                if (_dib != null) _dib.Dispose();
+                _dib = new DibSurface(size, size);
+                _dib.Clear();
+                using (Bitmap wrap = _dib.CreateWrappingBitmap())
+                using (Graphics g = Graphics.FromImage(wrap))
+                using (LinearGradientBrush body = new LinearGradientBrush(new Point(0, 0), new Point(size, size),
+                    Color.FromArgb(230, 255, 255, 255), Color.FromArgb(215, 238, 242, 247)))
+                using (Pen rim = new Pen(Color.FromArgb(220, 215, 225, 235), 1f))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.FillEllipse(body, 1f, 1f, R * 2f - 1f, R * 2f - 1f);
+                    g.DrawEllipse(rim, 1f, 1f, R * 2f - 1f, R * 2f - 1f);
+                }
+                Size = new Size(size, size);
+            }
+
+            Location = new Point((int)(X - R), (int)(Y - R));
+            IntPtr screenDc = GetDC(IntPtr.Zero);
+            POINT dst = new POINT { X = Left, Y = Top };
+            SIZE sz = new SIZE { cx = size, cy = size };
+            POINT src = new POINT();
+            BLENDFUNCTION blend = new BLENDFUNCTION { SourceConstantAlpha = 255, AlphaFormat = 1 };
+            UpdateLayeredWindow(Handle, screenDc, ref dst, ref sz, _dib.MemDc, ref src, 0, ref blend, 2);
+            ReleaseDC(IntPtr.Zero, screenDc);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            if (_dib != null) _dib.Dispose();
+            base.OnFormClosed(e);
+        }
+    }
+
+    // Снег на обычных (не развёрнутых) окнах и комки
+    public partial class OverlayForm
+    {
+        private const int WindowStep = 8;           // ширина столбика снега на окне
+        private const float MaxWindowSnow = 24f;    // максимум снега на окне
+        private const float MaxPileSnow = 80f;      // максимум горбика от разбитых комков
+        private const int WindowInset = 8;          // невидимые края окон Windows
+        private const int MaxBalls = 10;
+        private const float BreakSpeed = 11f;       // быстрее этого комок разбивается о панель
+        private const float MaxSwing = 0.785f;      // предел раскачивания: 45 градусов
+
+        private sealed class WindowSnow
+        {
+            public IntPtr Handle;
+            public Rectangle Rect;
+            public float[] Heights = new float[0];
+            public bool[] Visible = new bool[0];
+            public bool Active;
+            public bool BallSpawned;
+            public int LastX, LastY, DirX, DirY;
+            public readonly Queue<DateTime> Turns = new Queue<DateTime>(); // смены направления (тряска)
+        }
+
+        private struct Clump
+        {
+            public float X, Y, Vx, Vy, R;
+            public float MaxFall; // больше 0: лёгкая снежная пыль, падает медленно
+        }
+
+        private readonly Dictionary<IntPtr, WindowSnow> _windows = new Dictionary<IntPtr, WindowSnow>();
+        private readonly List<SnowballForm> _balls = new List<SnowballForm>();
+        private readonly List<Clump> _clumps = new List<Clump>();
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        private static extern bool IsZoomed(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int size);
+
+        private readonly uint _ownPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+
+        // Список окон сверху вниз: кто виден и кто кого закрывает
+        private void ScanWindows()
+        {
+            List<Rectangle> above = new List<Rectangle>();
+            uint ownPid = _ownPid;
+            foreach (WindowSnow w in _windows.Values) w.Active = false;
+
+            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (pid == ownPid) return true;
+
+                int cloaked;
+                try { if (DwmGetWindowAttribute(hWnd, 14, out cloaked, 4) == 0 && cloaked != 0) return true; }
+                catch (DllNotFoundException) { }
+
+                int ex = GetWindowLong(hWnd, -20);
+                if ((ex & WS_EX_TRANSPARENT) != 0) return true; // прозрачные оверлеи
+
+                System.Text.StringBuilder sb = new System.Text.StringBuilder(64);
+                GetClassName(hWnd, sb, sb.Capacity);
+                string cls = sb.ToString();
+                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return true;
+
+                RECT r;
+                if (!GetWindowRect(hWnd, out r)) return true;
+                Rectangle rect = Rectangle.FromLTRB(r.Left + WindowInset, r.Top, r.Right - WindowInset, r.Bottom - WindowInset);
+                if (rect.Width <= 0 || rect.Height <= 0) return true;
+
+                bool hasTitle = (GetWindowLong(hWnd, -16) & 0x00C00000) == 0x00C00000;
+                bool resizable = (GetWindowLong(hWnd, -16) & 0x00040000) != 0;
+                if ((hasTitle || resizable) && !IsZoomed(hWnd) && (ex & WS_EX_TOOLWINDOW) == 0
+                    && rect.Width >= 160 && rect.Height >= 80)
+                    TrackWindow(hWnd, rect, above);
+
+                above.Add(rect);
+                return true;
+            }, IntPtr.Zero);
+
+            List<IntPtr> closed = new List<IntPtr>();
+            foreach (IntPtr h in _windows.Keys)
+                if (!IsWindow(h)) closed.Add(h);
+            foreach (IntPtr h in closed) _windows.Remove(h);
+        }
+
+        private void TrackWindow(IntPtr hWnd, Rectangle rect, List<Rectangle> above)
+        {
+            WindowSnow w;
+            if (!_windows.TryGetValue(hWnd, out w))
+            {
+                w = new WindowSnow();
+                w.Handle = hWnd;
+                w.LastX = rect.Left;
+                w.LastY = rect.Top;
+                _windows.Add(hWnd, w);
+            }
+
+            bool sameSize = w.Rect.Size == rect.Size;
+            w.Rect = rect;
+            w.Active = true;
+
+            int bins = Math.Max(1, rect.Width / WindowStep);
+            if (w.Heights.Length != bins) Array.Resize(ref w.Heights, bins);
+            if (w.Visible.Length != bins) w.Visible = new bool[bins];
+
+            Screen screen = Screen.FromRectangle(rect);
+            for (int i = 0; i < bins; i++)
+            {
+                Point p = new Point(rect.Left + i * WindowStep + WindowStep / 2, rect.Top - 2);
+                bool visible = p.Y - screen.Bounds.Top > 12 && screen.Bounds.Contains(p);
+                for (int k = 0; visible && k < above.Count; k++)
+                    if (above[k].Contains(p)) visible = false;
+                w.Visible[i] = visible;
+            }
+
+            if (sameSize) DetectShake(w);
+            w.LastX = rect.Left;
+            w.LastY = rect.Top;
+        }
+
+        private void DetectShake(WindowSnow w)
+        {
+            DateTime now = DateTime.UtcNow;
+            int dx = w.Rect.Left - w.LastX;
+            int dy = w.Rect.Top - w.LastY;
+
+            if (Math.Abs(dx) > 6)
+            {
+                int dir = Math.Sign(dx);
+                if (w.DirX != 0 && dir != w.DirX) w.Turns.Enqueue(now);
+                w.DirX = dir;
+            }
+            if (Math.Abs(dy) > 6)
+            {
+                int dir = Math.Sign(dy);
+                if (w.DirY != 0 && dir != w.DirY) w.Turns.Enqueue(now);
+                w.DirY = dir;
+            }
+            while (w.Turns.Count > 0 && (now - w.Turns.Peek()).TotalSeconds > 1.0) w.Turns.Dequeue();
+
+            if (w.Turns.Count >= 3)
+            {
+                w.Turns.Clear();
+                ShakeOff(w);
+            }
+        }
+
+        private void ShakeOff(WindowSnow w)
+        {
+            for (int i = 0; i < w.Heights.Length; i++)
+            {
+                float h = w.Heights[i];
+                w.Heights[i] = 0f;
+                if (h < 0.5f || !w.Visible[i]) continue;
+
+                // каждый столбик снега рассыпается на много мелких крупинок
+                int count = 1 + (int)(h / 9f);
+                for (int n = 0; n < count && _clumps.Count < 600; n++)
+                {
+                    Clump c = new Clump();
+                    c.X = w.Rect.Left + (i + (float)_rng.NextDouble()) * WindowStep;
+                    c.Y = w.Rect.Top - (float)_rng.NextDouble() * h;
+                    c.Vx = (float)(_rng.NextDouble() * 2.4 - 1.2);
+                    c.Vy = -(float)(_rng.NextDouble() * 1.5);
+                    c.R = 1.5f + (float)_rng.NextDouble() * 2.5f;
+                    if (_rng.Next(12) == 0) c.R += 2f; // редкие комочки покрупнее
+                    c.MaxFall = 1.2f + c.R * 0.8f + (float)_rng.NextDouble();
+                    _clumps.Add(c);
+                }
+            }
+            w.BallSpawned = false;
+
+            foreach (SnowballForm b in _balls)
+                if (b.OnWindow == w.Handle)
+                {
+                    b.OnWindow = IntPtr.Zero;
+                    b.Vx = (float)(_rng.NextDouble() * 10.0 - 5.0);
+                    b.Vy = -4f;
+                }
+        }
+
+        // снежинка упала на верх окна?
+        private bool LandOnWindow(float x, float oldY, float newY)
+        {
+            foreach (WindowSnow w in _windows.Values)
+            {
+                if (!w.Active || x < w.Rect.Left || x >= w.Rect.Right) continue;
+                int bin = Math.Min(w.Heights.Length - 1, (int)((x - w.Rect.Left) / WindowStep));
+                if (!w.Visible[bin] || w.Heights[bin] >= MaxWindowSnow) continue;
+                float top = w.Rect.Top - w.Heights[bin];
+                if (oldY > top + 2f || newY < top) continue;
+
+                for (int k = -2; k <= 2; k++)
+                {
+                    int i = bin + k;
+                    if (i >= 0 && i < w.Heights.Length)
+                        w.Heights[i] = Math.Min(MaxWindowSnow, w.Heights[i] + 1.4f / (1 + Math.Abs(k)));
+                }
+                return true;
+            }
+            return false;
+        }
+
+        private MonitorZone ZoneAt(float x, float y)
+        {
+            foreach (MonitorZone z in _zones)
+                if (x >= z.Bounds.Left && x < z.Bounds.Right && y >= z.Bounds.Top - 2000 && y <= z.Bounds.Bottom + 100)
+                    return z;
+            return null;
+        }
+
+        // горбик на панели задач от разбитого комка
+        private void AddPile(MonitorZone z, float x, float r)
+        {
+            int center = (int)((x - z.TaskbarRect.Left) / DriftStep);
+            int half = Math.Max(1, (int)(r * 2f / DriftStep));
+            for (int k = -half; k <= half; k++)
+            {
+                int i = center + k;
+                if (i < 0 || i >= z.Heights.Length) continue;
+                float add = r * 1.2f * (float)Math.Cos(Math.PI / 2.0 * k / (half + 1));
+                z.Heights[i] = Math.Min(MaxPileSnow, z.Heights[i] + add);
+                z.Caps[i] = Math.Max(z.Caps[i], z.Heights[i]);
+            }
+        }
+
+        private void Burst(float x, float y, float r)
+        {
+            for (int i = 0; i < 14 && _clumps.Count < 300; i++)
+            {
+                Clump c = new Clump();
+                c.X = x;
+                c.Y = y - 4f;
+                c.Vx = (float)(_rng.NextDouble() * 10.0 - 5.0);
+                c.Vy = -(float)(_rng.NextDouble() * 6.0 + 1.0);
+                c.R = 1.5f + r * 0.1f;
+                _clumps.Add(c);
+            }
+        }
+
+        private void SpawnBall(float x, float y, float r)
+        {
+            if (_balls.Count >= MaxBalls) return;
+            SnowballForm b = new SnowballForm(x, y, r);
+            _balls.Add(b);
+            b.Show();
+            b.Render();
+        }
+
+        // пункт меню: комок падает на самое верхнее окно с открытым краем
+        private void SpawnBallFromMenu()
+        {
+            foreach (WindowSnow w in _windows.Values)
+                if (w.Active && Array.IndexOf(w.Visible, true) >= 0)
+                {
+                    int i = Array.IndexOf(w.Visible, true);
+                    SpawnBall(w.Rect.Left + i * WindowStep + 30f, w.Rect.Top - 60f, 16f);
+                    return;
+                }
+            Rectangle s = Screen.PrimaryScreen.Bounds;
+            SpawnBall(s.Left + s.Width / 2f, s.Top + s.Height / 2f, 16f);
+        }
+
+        private void RemoveBall(int index)
+        {
+            SnowballForm b = _balls[index];
+            _balls.RemoveAt(index);
+            foreach (SnowballForm other in _balls)
+                if (other.Under == b) other.Under = null;
+            b.Close();
+            b.Dispose();
+        }
+
+        private void ClearWindowSnow()
+        {
+            while (_balls.Count > 0) RemoveBall(_balls.Count - 1);
+            _clumps.Clear();
+            foreach (WindowSnow w in _windows.Values) w.BallSpawned = false;
+        }
+
+        private void UpdateWindowSnow()
+        {
+            if (_frames % 2 == 0) ScanWindows();
+            TryBuildSnowman();
+            UpdateSnowmanGrips();
+
+            if (++_frames % 30 == 0 && !_menu.Visible)
+                foreach (SnowballForm b in _balls)
+                    SetWindowPos(b.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | 0x0001 | 0x0002);
+
+            foreach (WindowSnow w in _windows.Values)
+            {
+                float sum = 0f;
+                for (int i = 0; i < w.Heights.Length; i++)
+                {
+                    if (_melting) w.Heights[i] = Math.Max(0f, w.Heights[i] - 0.9f);
+                    sum += w.Heights[i];
+                }
+
+                // когда на окне накопилось достаточно снега, появляется комок
+                if (!_melting && w.Active && !w.BallSpawned && sum / w.Heights.Length > MaxWindowSnow * 0.5f)
+                {
+                    int i = _rng.Next(0, w.Heights.Length);
+                    if (w.Visible[i])
+                    {
+                        w.BallSpawned = true;
+                        SpawnBall(w.Rect.Left + i * WindowStep, w.Rect.Top - MaxWindowSnow - 20f, 14f);
+                    }
+                }
+            }
+
+            for (int i = _balls.Count - 1; i >= 0; i--)
+                UpdateBall(i);
+
+            for (int i = _clumps.Count - 1; i >= 0; i--)
+            {
+                Clump c = _clumps[i];
+                if (c.MaxFall > 0f)
+                {
+                    c.Vy = Math.Min(c.MaxFall, c.Vy + 0.12f);
+                    c.Vx = c.Vx * 0.97f + (float)(_rng.NextDouble() - 0.5) * 0.3f; // покачивается в воздухе
+                }
+                else c.Vy += 0.5f;
+                c.X += c.Vx;
+                c.Y += c.Vy;
+                MonitorZone z = ZoneAt(c.X, c.Y);
+                if (z == null) { _clumps.RemoveAt(i); continue; }
+                if (c.Vy > 0 && c.Y >= z.TaskbarRect.Top)
+                {
+                    int bin = (int)((c.X - z.TaskbarRect.Left) / DriftStep);
+                    if (bin >= 0 && bin < z.Heights.Length) AddSnow(z, bin, c.R * (c.MaxFall > 0f ? 0.12f : 0.5f));
+                    _clumps.RemoveAt(i);
+                    continue;
+                }
+                _clumps[i] = c;
+            }
+        }
+
+        // Невидимое окошко над верхом снеговика, за которое его можно схватить
+        private sealed class SnowmanGrip : Form
+        {
+            public StandingSnowman Man;
+            public MonitorZone Zone;
+
+            public SnowmanGrip()
+            {
+                FormBorderStyle = FormBorderStyle.None;
+                ShowInTaskbar = false;
+                StartPosition = FormStartPosition.Manual;
+                TopMost = true;
+                BackColor = Color.White;
+                Opacity = 0.01;
+                Cursor = Cursors.Hand;
+            }
+
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    CreateParams cp = base.CreateParams;
+                    cp.ExStyle |= 0x00000008 | 0x00000080 | 0x08000000;
+                    return cp;
+                }
+            }
+
+            protected override bool ShowWithoutActivation { get { return true; } }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                if (e.Button != MouseButtons.Left) return;
+                Point p = Cursor.Position;
+                Man.Held = true;
+                Man.PrevDx = Man.PrevDy = 0f;
+                Man.GrabY = p.Y;
+                Man.LastX = p.X;
+                Man.LastY = p.Y;
+                Man.Vx = Man.Vy = 0f;
+                Capture = true;
+            }
+
+            protected override void OnMouseUp(MouseEventArgs e)
+            {
+                base.OnMouseUp(e);
+                if (e.Button == MouseButtons.Left) Man.Held = false;
+            }
+
+            protected override void OnMouseCaptureChanged(EventArgs e)
+            {
+                base.OnMouseCaptureChanged(e);
+                if (!Capture && Man != null) Man.Held = false;
+            }
+        }
+
+        private readonly List<SnowmanGrip> _grips = new List<SnowmanGrip>();
+        private int _frames = 0;
+
+        private void Appear(MonitorZone z, StandingSnowman man)
+        {
+            man.Born = DateTime.UtcNow;
+            for (int i = -1; i <= 1; i++)
+                Burst(man.X + i * 25f, z.TaskbarRect.Top, 20f); // снежные брызги
+        }
+
+        // большой внизу, средний посередине, маленький сверху: получается снеговик
+        private void TryBuildSnowman()
+        {
+            if (_melting) return;
+            foreach (SnowballForm head in _balls)
+            {
+                SnowballForm middle = head.Under;
+                if (middle == null || middle.Under == null) continue;
+                SnowballForm bottom = middle.Under;
+                if (!bottom.OnGround || head.Held || middle.Held || bottom.Held) continue;
+
+                if (bottom.R < 20f) continue;                  // низ: средний или большой
+                if (middle.R < 13f || head.R < 13f) continue;  // остальные: любые, кроме мелких
+
+                MonitorZone z = ZoneAt(bottom.X, bottom.Y);
+                if (z == null) continue;
+
+                StandingSnowman man = new StandingSnowman();
+                man.X = bottom.X;
+                man.HeightPx = Math.Max(110f, z.TaskbarRect.Height * 3.2f);
+                man.Alpha = 1f;
+                z.Snowmen.Add(man);
+                Appear(z, man);
+
+                RemoveBall(_balls.IndexOf(head));
+                RemoveBall(_balls.IndexOf(middle));
+                RemoveBall(_balls.IndexOf(bottom));
+                return; // список изменился, остальное в следующем кадре
+            }
+        }
+
+        private void UpdateSnowmanGrips()
+        {
+            // убираем ручки снеговиков, которых уже нет
+            for (int i = _grips.Count - 1; i >= 0; i--)
+            {
+                SnowmanGrip old = _grips[i];
+                if (_melting || !_zones.Contains(old.Zone) || !old.Zone.Snowmen.Contains(old.Man))
+                {
+                    _grips.RemoveAt(i);
+                    old.Close();
+                    old.Dispose();
+                }
+            }
+            if (_melting) return;
+
+            foreach (MonitorZone z in _zones)
+                foreach (StandingSnowman man in z.Snowmen)
+                    if (!_grips.Exists(delegate(SnowmanGrip g) { return g.Man == man; }))
+                    {
+                        SnowmanGrip grip = new SnowmanGrip();
+                        grip.Man = man;
+                        grip.Zone = z;
+                        _grips.Add(grip);
+                        grip.Show();
+                    }
+
+            for (int i = _grips.Count - 1; i >= 0; i--)
+            {
+                SnowmanGrip grip = _grips[i];
+                StandingSnowman man = grip.Man;
+                MonitorZone z = grip.Zone;
+
+                float arm = man.HeightPx * 0.75f; // от основания до места хвата
+                float groundTop = z.TaskbarRect.Top;
+
+                if (man.Held)
+                {
+                    Point p = Cursor.Position;
+                    float dx = p.X - man.LastX, dy = p.Y - man.LastY;
+                    man.LastX = p.X;
+                    man.LastY = p.Y;
+                    man.Vx = man.Vx * 0.5f + dx * 0.5f;
+                    man.Vy = man.Vy * 0.5f + dy * 0.5f;
+
+                    if (!man.Torn)
+                    {
+                        // маятник: рука только толкает его, а назад тянет «гравитация»
+                        man.Omega = (man.Omega + dx * 0.0014f - (float)Math.Sin(man.Angle) * 0.011f) * 0.988f;
+                        man.Angle += man.Omega;
+                        if (Math.Abs(man.Angle) > MaxSwing)
+                        {
+                            man.Angle = Math.Sign(man.Angle) * MaxSwing;
+                            man.Omega *= -0.4f;
+                        }
+
+                        // оторвать можно только сильным рывком
+                        bool pullUp = man.GrabY - p.Y > 70f && -dy > 35f;
+                        bool yank = Math.Sqrt(dx * dx + dy * dy) > 90f;
+                        if (pullUp || yank)
+                        {
+                            man.Torn = true;
+                            man.Angle = 0f;
+                            man.Omega = 0f;
+                            dx = dy = 0f;
+                        }
+                        man.PrevDx = dx;
+                        man.PrevDy = dy;
+                    }
+
+                    if (man.Torn)
+                    {
+                        // настоящий маятник: точка подвеса под курсором, качается от её ускорения
+                        float len = Math.Max(60f, man.HeightPx * 0.45f);
+                        float ax = dx - man.PrevDx, ay = dy - man.PrevDy;
+                        man.PrevDx = dx;
+                        man.PrevDy = dy;
+                        float sin = (float)Math.Sin(man.Angle), cos = (float)Math.Cos(man.Angle);
+                        float g = Math.Max(0f, 0.8f + Math.Max(-20f, Math.Min(20f, ay)) * 0.3f);
+                        man.Omega += (-g * sin + Math.Max(-40f, Math.Min(40f, ax)) * cos * 0.6f) / len;
+                        man.Omega *= 0.99f;
+                        man.Angle += man.Omega;
+                        if (Math.Abs(man.Angle) > MaxSwing)
+                        {
+                            man.Angle = Math.Sign(man.Angle) * MaxSwing;
+                            man.Omega *= -0.4f;
+                        }
+                        man.PivotX = p.X;
+                        float lowest = arm * (float)Math.Cos(man.Angle) + EdgeDrop(man);
+                        man.PivotY = Math.Min(p.Y, groundTop - lowest);
+                        man.X = Math.Max(z.Bounds.Left, Math.Min(z.Bounds.Right, (float)p.X));
+                        man.Lift = Math.Max(0f, groundTop - (man.PivotY + arm));
+                    }
+                }
+                else if (man.Torn)
+                {
+                    // отпустили оторванного: бросок разбивает, иначе встаёт на панель
+                    if (Math.Sqrt(man.Vx * man.Vx + man.Vy * man.Vy) > BreakSpeed) { BreakSnowman(grip); continue; }
+                    man.Torn = false;
+                    man.Lift = 0f;
+                    man.Vx = man.Vy = 0f;
+                }
+                else
+                {
+                    // качается сам, пока не успокоится
+                    man.Omega = (man.Omega - (float)Math.Sin(man.Angle) * 0.011f) * 0.988f;
+                    man.Angle += man.Omega;
+                }
+
+                float headX = man.Torn ? man.PivotX : man.X + (float)Math.Sin(man.Angle) * arm;
+                float headY = man.Torn ? man.PivotY : groundTop - (float)Math.Cos(man.Angle) * arm;
+                int w = (int)(man.HeightPx * 0.5f);
+                Rectangle area = new Rectangle((int)(headX - w / 2f), (int)(headY - w / 2f), w, w);
+                if (grip.Bounds != area) grip.Bounds = area;
+            }
+        }
+
+        private void BreakSnowman(SnowmanGrip grip)
+        {
+            StandingSnowman man = grip.Man;
+            float ground = grip.Zone.TaskbarRect.Top - man.Lift;
+            float[] size = { 0.20f, 0.16f, 0.12f };   // нижний, средний, голова
+            float[] height = { 0.20f, 0.56f, 0.84f };
+            for (int i = 0; i < 3; i++)
+            {
+                float r = Math.Max(10f, Math.Min(36f, man.HeightPx * size[i]));
+                if (_balls.Count >= MaxBalls) RemoveBall(0);
+                SpawnBall(man.X + (i - 1) * 25f, ground - man.HeightPx * height[i], r);
+                SnowballForm b = _balls[_balls.Count - 1];
+                b.Vx = man.Vx * 0.4f + (i - 1) * 4f;
+                b.Vy = -10f - i * 2f; // подлетают вверх, чтобы их можно было поймать
+            }
+
+            grip.Zone.Snowmen.Remove(man);
+            _grips.Remove(grip);
+            grip.Close();
+            grip.Dispose();
+        }
+
+        // где лежал бы комок на этом окне; false, если под ним нет открытого края
+        private bool WindowSurface(WindowSnow w, float x, float r, out float y)
+        {
+            y = 0f;
+            if (!w.Active || x < w.Rect.Left || x >= w.Rect.Right) return false;
+            int bin = Math.Min(w.Heights.Length - 1, (int)((x - w.Rect.Left) / WindowStep));
+            if (!w.Visible[bin]) return false;
+            y = w.Rect.Top - w.Heights[bin] * 0.5f - r;
+            return true;
+        }
+
+        // где лежал бы комок на панели задач
+        private float GroundSurface(MonitorZone z, float x, float r)
+        {
+            float h = 0f;
+            int bin = (int)((x - z.TaskbarRect.Left) / DriftStep);
+            if (bin >= 0 && bin < z.Heights.Length) h = z.Heights[bin];
+            return z.TaskbarRect.Top - h * 0.5f - r;
+        }
+
+        // брошенный комок попал в снеговика: оба рассыпаются
+        private bool HitSnowman(int index)
+        {
+            SnowballForm b = _balls[index];
+            if (Math.Sqrt(b.Vx * b.Vx + b.Vy * b.Vy) < 9f) return false; // медленный не разбивает
+
+            foreach (SnowmanGrip grip in _grips)
+            {
+                StandingSnowman man = grip.Man;
+                float ground = grip.Zone.TaskbarRect.Top - man.Lift;
+                if (man.Held || Math.Abs(b.X - man.X) > man.HeightPx * 0.25f + b.R
+                    || b.Y + b.R < ground - man.HeightPx || b.Y - b.R > ground) continue;
+
+                Burst(b.X, b.Y, b.R);
+                man.Vx = b.Vx;
+                RemoveBall(index);
+                BreakSnowman(grip);
+                return true;
+            }
+            return false;
+        }
+
+        private void UpdateBall(int index)
+        {
+            SnowballForm b = _balls[index];
+            float surface;
+            WindowSnow w;
+
+            if (b.Held)
+            {
+                PointF t = b.Target;
+                float tx = t.X, ty = t.Y;
+
+                // катаем комок по снегу на окне: он растёт и собирает снег
+                foreach (WindowSnow win in _windows.Values)
+                {
+                    if (!WindowSurface(win, tx, b.R, out surface) || ty < surface - 6f || ty > surface + b.R * 2f) continue;
+                    ty = surface;
+                    int bin = Math.Min(win.Heights.Length - 1, (int)((tx - win.Rect.Left) / WindowStep));
+                    float moved = Math.Abs(tx - b.X);
+                    if (moved > 0.5f && win.Heights[bin] > 1f)
+                    {
+                        b.R = Math.Min(38f, b.R + moved * 0.04f);
+                        win.Heights[bin] = Math.Max(0f, win.Heights[bin] - moved);
+                    }
+                    break;
+                }
+
+                // то же самое на панели задач
+                MonitorZone ground = ZoneAt(tx, ty);
+                if (ground != null)
+                {
+                    float floor = GroundSurface(ground, tx, b.R);
+                    if (ty >= floor - 6f)
+                    {
+                        ty = floor;
+                        int bin = (int)((tx - ground.TaskbarRect.Left) / DriftStep);
+                        float moved = Math.Abs(tx - b.X);
+                        if (bin >= 0 && bin < ground.Heights.Length && moved > 0.5f && ground.Heights[bin] > 1f)
+                        {
+                            b.R = Math.Min(38f, b.R + moved * 0.04f);
+                            ground.Heights[bin] = Math.Max(0f, ground.Heights[bin] - moved * 0.5f);
+                        }
+                    }
+                }
+
+                b.Vx = Math.Max(-30f, Math.Min(30f, b.Vx * 0.5f + (tx - b.X) * 0.5f));
+                b.Vy = Math.Max(-30f, Math.Min(30f, b.Vy * 0.5f + (ty - b.Y) * 0.5f));
+                b.X = tx;
+                b.Y = ty;
+            }
+            else if (b.Under != null)
+            {
+                SnowballForm u = b.Under;
+                if (u.Held || u.IsDisposed) b.Under = null;
+                else
+                {
+                    float sum = u.R + b.R;
+                    b.X = u.X + b.UnderDx;
+                    b.Y = u.Y - (float)Math.Sqrt(Math.Max(0f, sum * sum - b.UnderDx * b.UnderDx)) + 3f;
+                }
+            }
+            else if (b.OnWindow != IntPtr.Zero)
+            {
+                if (_windows.TryGetValue(b.OnWindow, out w) && WindowSurface(w, w.Rect.Left + b.WindowOffset, b.R, out surface))
+                {
+                    b.X = w.Rect.Left + b.WindowOffset;
+                    b.Y = surface;
+                }
+                else b.OnWindow = IntPtr.Zero; // окно закрыли, свернули или перекрыли
+            }
+            else if (b.OnGround)
+            {
+                MonitorZone ground = ZoneAt(b.X, b.Y);
+                if (ground == null) { RemoveBall(index); return; }
+                b.Y = GroundSurface(ground, b.X, b.R);
+            }
+            else
+            {
+                float oldY = b.Y;
+                b.Vy = Math.Min(24f, b.Vy + 0.8f);
+                b.Vx *= 0.99f;
+                b.X += b.Vx;
+                b.Y += b.Vy;
+
+                if (HitSnowman(index)) return;
+
+                if (b.Vy > 0)
+                {
+                    // на другой комок
+                    foreach (SnowballForm u in _balls)
+                    {
+                        if (u == b || u.Held || u.Y <= oldY) continue;
+                        float dx = b.X - u.X, dy = b.Y - u.Y, sum = u.R + b.R;
+                        if (dx * dx + dy * dy > sum * sum) continue;
+                        if (Math.Abs(dx) < sum * 0.7f && (u.Under != null || u.OnWindow != IntPtr.Zero || u.OnGround))
+                        {
+                            b.Under = u;
+                            b.UnderDx = dx;
+                            b.Vx = b.Vy = 0f;
+                        }
+                        else b.Vx += dx >= 0 ? 1.5f : -1.5f;
+                        break;
+                    }
+
+                    // на окно
+                    if (b.Under == null)
+                        foreach (WindowSnow win in _windows.Values)
+                            if (WindowSurface(win, b.X, b.R, out surface) && oldY <= surface + 8f && b.Y >= surface)
+                            {
+                                b.OnWindow = win.Handle;
+                                b.WindowOffset = b.X - win.Rect.Left;
+                                b.Y = surface;
+                                b.Vx = b.Vy = 0f;
+                                break;
+                            }
+                }
+
+                // на панель задач: быстрый комок разбивается, аккуратно положенный остаётся
+                MonitorZone z = ZoneAt(b.X, b.Y);
+                if (z == null) { RemoveBall(index); return; }
+                if (b.OnWindow == IntPtr.Zero && b.Under == null && b.Y >= GroundSurface(z, b.X, b.R))
+                {
+                    if (Math.Sqrt(b.Vx * b.Vx + b.Vy * b.Vy) > BreakSpeed)
+                    {
+                        AddPile(z, b.X, b.R);
+                        Burst(b.X, z.TaskbarRect.Top, b.R);
+                        RemoveBall(index);
+                        return;
+                    }
+                    b.OnGround = true;
+                    b.Y = GroundSurface(z, b.X, b.R);
+                    b.Vx = b.Vy = 0f;
+                }
+            }
+
+            b.Render();
+        }
+
+        private void DrawWindowSnow(Graphics g)
+        {
+            foreach (WindowSnow w in _windows.Values)
+            {
+                if (!w.Active) continue;
+                float baseY = w.Rect.Top - Top + 1f;
+                float left = w.Rect.Left - Left;
+                int n = w.Heights.Length;
+                int b = 0;
+                while (b < n)
+                {
+                    if (!w.Visible[b] || w.Heights[b] < 0.5f) { b++; continue; }
+                    List<PointF> crest = new List<PointF>();
+                    crest.Add(new PointF(left + b * WindowStep, baseY));
+                    for (; b < n && w.Visible[b] && w.Heights[b] >= 0.5f; b++)
+                    {
+                        float prev = b > 0 ? w.Heights[b - 1] : 0f;
+                        float next = b < n - 1 ? w.Heights[b + 1] : 0f;
+                        crest.Add(new PointF(left + (b + 0.5f) * WindowStep, baseY - (prev + w.Heights[b] * 2f + next) * 0.25f));
+                    }
+                    crest.Add(new PointF(left + b * WindowStep, baseY));
+                    DrawMound(g, crest.ToArray());
+                }
+            }
+
+            foreach (Clump c in _clumps)
+            {
+                Bitmap dot = GetDot(c.R);
+                g.DrawImageUnscaled(dot, (int)(c.X - Left) - dot.Width / 2, (int)(c.Y - Top) - dot.Height / 2);
+            }
+        }
+
+        private readonly Bitmap[] _dots = new Bitmap[10];
+
+        private Bitmap GetDot(float radius)
+        {
+            int r = Math.Max(1, Math.Min(_dots.Length - 1, (int)Math.Round(radius)));
+            if (_dots[r] == null)
+            {
+                _dots[r] = new Bitmap(r * 2 + 2, r * 2 + 2, PixelFormat.Format32bppPArgb);
+                using (Graphics g = Graphics.FromImage(_dots[r]))
+                using (SolidBrush white = new SolidBrush(Color.FromArgb(240, 250, 253, 255)))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.FillEllipse(white, 1, 1, r * 2, r * 2);
+                }
+            }
+            return _dots[r];
         }
     }
 }
